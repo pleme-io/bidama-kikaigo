@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "bluefile_b3": "b3:0a432f95ee490cafe2b7668db3c4601434e96d18568a1fe643abf0f53056172b",
+  "manifest": {
+    "schema": 1,
+    "name": "bidama-kikaigo",
+    "version": "0.1.0",
+    "needs": {},
+    "when": "anytime",
+    "sources": {},
+    "packages": [
+      "bidamas"
+    ],
+    "runs": {},
+    "tools": [
+      "llvmPackages.llvm"
+    ],
+    "checks": {},
+    "apps": {},
+    "catalog": "bidamas/CATALOG.md",
+    "coverage": "gen/test-beside.b"
+  },
+  "sources": {}
+}
