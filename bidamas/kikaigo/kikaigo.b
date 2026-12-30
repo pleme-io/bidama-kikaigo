@@ -26,8 +26,63 @@ ALU = [
   ["add", 1, 0, 5],
   ["sub", 41, 5, 45],
   ["cmp", 57, 7, 61],
-  ["and", 33, 4, 37]
+  ["and", 33, 4, 37],
+  ["or", 9, 1, 13],
+  ["xor", 49, 6, 53]
 ]
+
+@doc """
+UNARY: the operations on one register through the F7 opcode: per operation its ModRM digit. `mul` and `div` read rax and rdx, unsigned; `idiv` is their signed kin.
+
+    UNARY[2][0] #=> "mul"
+"""
+UNARY = [["not", 2], ["neg", 3], ["mul", 4], ["div", 6]]
+
+@doc """
+SHIFTS: the shifts, by an immediate or by cl: per operation its ModRM digit.
+
+    SHIFTS[0] #=> ["shl", 4]
+"""
+SHIFTS = [["shl", 4], ["shr", 5], ["sar", 7]]
+
+@doc """
+DOUBLES: the scalar double operations of SSE2 between two xmm registers: per operation its mandatory prefix and its opcode after 0F.
+
+    DOUBLES[0] #=> ["addsd", 242, 88]
+"""
+DOUBLES = [
+  ["addsd", 242, 88],
+  ["mulsd", 242, 89],
+  ["subsd", 242, 92],
+  ["divsd", 242, 94],
+  ["sqrtsd", 242, 81],
+  ["ucomisd", 102, 46]
+]
+
+@doc """
+XMMS: the eight double registers this encoder names, in hardware order.
+
+    XMMS[1] #=> "xmm1"
+"""
+XMMS = %w[xmm0 xmm1 xmm2 xmm3 xmm4 xmm5 xmm6 xmm7]
+
+@doc """
+xmm: the hardware number of a double register.
+
+    xmm("xmm3") #=> 3
+"""
+def xmm(name)
+  i = index_of(XMMS, name)
+  if i < 0
+    raise(:unknown_register, "kikaigo: no double register `#{name}`")
+  else
+    i
+  end
+end
+
+def in_table(table, op)
+  find_first((x) -> x[0] == op, table)
+end
 
 @doc """
 reg: the hardware number of a 64-bit register name, 0 for rax to 15 for r15.
@@ -171,6 +226,33 @@ def encode(i)
     )
   elsif op == "cqo"
     [72, 153]
+  elsif op == "rdtsc"
+    [15, 49]
+  elsif in_table(UNARY, op) != nil
+    r = reg(i[:dst])
+    [rex(0, r), 247, modrm(in_table(UNARY, op)[1], r)]
+  elsif in_table(SHIFTS, op) != nil
+    r = reg(i[:dst])
+    digit = in_table(SHIFTS, op)[1]
+    if i[:imm].nil?
+      [rex(0, r), 211, modrm(digit, r)]
+    elsif i[:imm] == 1
+      [rex(0, r), 209, modrm(digit, r)]
+    else
+      [rex(0, r), 193, modrm(digit, r), i[:imm]]
+    end
+  elsif in_table(DOUBLES, op) != nil
+    d = in_table(DOUBLES, op)
+    [d[1], 15, d[2], modrm(xmm(i[:dst]), xmm(i[:src]))]
+  elsif op == "movq_in"
+    r = reg(i[:src])
+    [102, rex(0, r), 15, 110, modrm(xmm(i[:dst]), r)]
+  elsif op == "movq_out"
+    r = reg(i[:dst])
+    [102, rex(0, r), 15, 126, modrm(xmm(i[:src]), r)]
+  elsif op == "cvtsi2sd"
+    r = reg(i[:src])
+    [242, rex(0, r), 15, 42, modrm(xmm(i[:dst]), r)]
   elsif op == "idiv"
     r = reg(i[:src])
     [rex(0, r), 247, modrm(7, r)]
@@ -203,7 +285,7 @@ def encode(i)
   elsif op == "bytes"
     i[:bytes]
   elsif op == "align"
-    map((k) -> 0, range(0, i[:pad] or 0))
+    map((_k) -> 0, range(0, i[:pad] or 0))
   elsif op == "call_r11"
     [65, 255, 19]
   elsif op == "push_rbp"
@@ -315,6 +397,24 @@ def text(i)
     "movabsq $#{to_s(i[:imm])}, %#{i[:dst]}"
   elsif op == "cqo"
     "cqto"
+  elsif op == "rdtsc"
+    "rdtsc"
+  elsif in_table(UNARY, op) != nil
+    "#{op}q %#{i[:dst]}"
+  elsif in_table(SHIFTS, op) != nil
+    if i[:imm].nil?
+      "#{op}q %cl, %#{i[:dst]}"
+    elsif i[:imm] == 1
+      "#{op}q %#{i[:dst]}"
+    else
+      "#{op}q $#{to_s(i[:imm])}, %#{i[:dst]}"
+    end
+  elsif in_table(DOUBLES, op) != nil
+    "#{op} %#{i[:src]}, %#{i[:dst]}"
+  elsif op == "movq_in" or op == "movq_out"
+    "movq %#{i[:src]}, %#{i[:dst]}"
+  elsif op == "cvtsi2sd"
+    "cvtsi2sdq %#{i[:src]}, %#{i[:dst]}"
   elsif op == "idiv"
     "idivq %#{i[:src]}"
   elsif op == "load_byte"
@@ -344,7 +444,13 @@ CONDS = [
   ["ne", 149, 133],
   ["le", 158, 142],
   ["ge", 157, 141],
-  ["o", 144, 128]
+  ["o", 144, 128],
+  ["b", 146, 130],
+  ["ae", 147, 131],
+  ["be", 150, 134],
+  ["a", 151, 135],
+  ["p", 154, 138],
+  ["np", 155, 139]
 ]
 
 @doc """
@@ -382,7 +488,18 @@ def link(insns)
   )
   laid = padded[0]
   ends = padded[1]
-  at = (name) -> ends[index_of(map((i) -> i[:name], laid), name)]
+  places = reduce(
+    fn(m, k)
+      if laid[k][:op] == "label"
+        assoc(m, to_s(laid[k].name), ends[k])
+      else
+        m
+      end
+    end,
+    {},
+    range(0, length(laid))
+  )
+  at = (name) -> placed_at(places, name)
   map(
     fn(k)
       i = laid[k]
@@ -394,6 +511,15 @@ def link(insns)
     end,
     range(0, length(laid))
   )
+end
+
+def placed_at(places, name)
+  at = get(places, to_s(name))
+  if at.nil?
+    raise(:unknown_label, "kikaigo: no label `#{name}`")
+  else
+    at
+  end
 end
 
 @doc """
@@ -527,6 +653,38 @@ def corpus()
       )
     end
   )
+  one = flat_map(REGS, (r) -> map((u) -> {op: u[0], dst: r}, UNARY))
+  shifts = flat_map(
+    REGS,
+    fn(r)
+      flat_map(
+        SHIFTS,
+        fn(x)
+          [
+            {op: x[0], dst: r},
+            {op: x[0], dst: r, imm: 1},
+            {op: x[0], dst: r, imm: 2},
+            {op: x[0], dst: r, imm: 63}
+          ]
+        end
+      )
+    end
+  )
+  doubles = flat_map(
+    DOUBLES,
+    (o) -> flat_map(XMMS, (d) -> map((x) -> {op: o[0], dst: d, src: x}, XMMS))
+  )
+  crossed = flat_map(
+    REGS,
+    fn(r)
+      [
+        {op: "movq_in", dst: "xmm0", src: r},
+        {op: "movq_in", dst: "xmm7", src: r},
+        {op: "movq_out", dst: r, src: "xmm1"},
+        {op: "cvtsi2sd", dst: "xmm5", src: r}
+      ]
+    end
+  )
   sets = map((c) -> {op: "set", cond: c[0]}, CONDS)
   rest_ops = [
     {op: "movzx"},
@@ -534,6 +692,7 @@ def corpus()
     {op: "pop_rbp"},
     {op: "call_r11"},
     {op: "cqo"},
+    {op: "rdtsc"},
     {op: "ret"},
     {op: "syscall"}
   ]
@@ -551,7 +710,25 @@ def corpus()
       )
     end
   )
-  append(*[rr, ri, mem, at, based, mul, stack, bytes, sets, rest_ops, wide])
+  append(
+    *[
+      rr,
+      ri,
+      mem,
+      at,
+      based,
+      mul,
+      stack,
+      bytes,
+      sets,
+      rest_ops,
+      wide,
+      one,
+      shifts,
+      doubles,
+      crossed
+    ]
+  )
 end
 
 test "golden encodings from llvm-mc 21.1.7"
@@ -612,7 +789,7 @@ test "an unknown register, an unknown op and a wide immediate are refused by nam
   end
   assert k(() -> encode({op: "mov", dst: "eax", src: "rax"})) ==
     :unknown_register
-  assert k(() -> encode({op: "xor", dst: "rax", src: "rax"})) == :unknown_op
+  assert k(() -> encode({op: "rol", dst: "rax", src: "rax"})) == :unknown_op
   assert k(() -> encode({op: "add", dst: "rax", imm: 2_147_483_648})) ==
     :out_of_range
 end
@@ -631,7 +808,7 @@ test "jumps resolve to their labels and conditions refuse a code they do not kno
   assert linked[3][:rel] == 0
   assert assemble([{op: "jmp", label: "a"}, {op: "label", name: "a"}]) ==
     [233, 0, 0, 0, 0]
-  assert length(CONDS) == 7
+  assert length(CONDS) == 13
   assert cond_row("l")[1] == 156
   assert last_or0([3, 4]) == 4
   k = begin
@@ -699,7 +876,7 @@ end
 
 test "the helpers are exercised by name"
   assert length(REGS) == 16
-  assert length(ALU) == 5
+  assert length(ALU) == 7
   assert reg("rax") == 0
   assert row("cmp")[1] == 57
   assert rex(0, 0) == 72
@@ -710,16 +887,20 @@ test "the helpers are exercised by name"
   assert check_imm(7) == 7
   assert assemble([{op: "ret"}]) == [195]
   assert length(corpus) ==
-    5 * 16 * 16 +
-      5 * 16 * 10 +
+    7 * 16 * 16 +
+      7 * 16 * 10 +
       16 * 6 * 2 +
       16 * 2 +
       7 * 3 * 2 +
       16 * 16 +
       16 * 5 +
       12 * 8 +
-      7 +
-      7 +
+      13 +
+      8 +
+      16 * 4 +
+      16 * 4 +
+      16 * 3 * 4 +
+      6 * 8 * 8 +
       16 * 4
   assert encode({op: "push", src: "r12"}) == [65, 84]
   assert encode({op: "pop", dst: "rdi"}) == [95]
@@ -734,4 +915,42 @@ test "every corpus instruction prints as text and encodes to bytes beside the en
   assert text({op: "syscall"}) == "syscall"
   assert text({op: "cqo"}) == "cqto"
   assert text({op: "call_r11"}) == "callq *(%r11)"
+end
+
+test "bits, unsigned words and doubles encode as llvm-mc writes them"
+  golden = [
+    [{op: "xor", dst: "rax", src: "rcx"}, [72, 49, 200]],
+    [{op: "or", dst: "r9", imm: 1}, [73, 131, 201, 1]],
+    [{op: "mul", dst: "rcx"}, [72, 247, 225]],
+    [{op: "div", dst: "r8"}, [73, 247, 240]],
+    [{op: "not", dst: "rax"}, [72, 247, 208]],
+    [{op: "neg", dst: "rax"}, [72, 247, 216]],
+    [{op: "shl", dst: "rax"}, [72, 211, 224]],
+    [{op: "sar", dst: "rax", imm: 32}, [72, 193, 248, 32]],
+    [{op: "addsd", dst: "xmm0", src: "xmm1"}, [242, 15, 88, 193]],
+    [{op: "ucomisd", dst: "xmm0", src: "xmm1"}, [102, 15, 46, 193]],
+    [{op: "movq_in", dst: "xmm0", src: "rax"}, [102, 72, 15, 110, 192]],
+    [{op: "movq_out", dst: "rax", src: "xmm0"}, [102, 72, 15, 126, 192]],
+    [{op: "cvtsi2sd", dst: "xmm0", src: "rax"}, [242, 72, 15, 42, 192]]
+  ]
+  map((g) -> assert encode(g[0]) == g[1], golden)
+  assert xmm("xmm3") == 3
+  assert in_table(SHIFTS, "rol").nil?
+  assert (xmm("xmm9") rescue :refused) == :refused
+end
+
+test "the printed text of the new operations is what llvm-mc reads"
+  assert text({op: "shl", dst: "rax"}) == "shlq %cl, %rax"
+  assert text({op: "sar", dst: "rax", imm: 1}) == "sarq %rax"
+  assert text({op: "shr", dst: "rax", imm: 9}) == "shrq $9, %rax"
+  assert text({op: "mul", dst: "rcx"}) == "mulq %rcx"
+  assert text({op: "divsd", dst: "xmm0", src: "xmm1"}) == "divsd %xmm1, %xmm0"
+  assert text({op: "movq_in", dst: "xmm0", src: "rax"}) == "movq %rax, %xmm0"
+  assert text({op: "cvtsi2sd", dst: "xmm0", src: "rax"}) ==
+    "cvtsi2sdq %rax, %xmm0"
+end
+
+test "a jump to a label no one placed is refused by name"
+  assert (link([{op: "jmp", label: "gone"}]) rescue :refused) == :refused
+  assert placed_at({"a" => 3}, "a") == 3
 end
